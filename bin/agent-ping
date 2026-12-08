@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# agent-ping: let an automated agent ping a human's phone through a self-hosted ntfy server.
+#
+# Usage:
+#   agent-ping [--dry-run] "<agent name>" <urgent|high|normal|low> <reason> "<context>"
+#
+#   reason: approval | question | inbox | blocked | done | info
+#
+# Configuration (environment):
+#   AGENT_PING_URL     base URL of your ntfy server, e.g. https://ntfy.example.com   (required)
+#   AGENT_PING_TOPIC   topic to publish to                                           (required)
+#   AGENT_PING_TOKEN   bearer token with write access to the topic                   (optional)
+#
+# The token is passed to curl on stdin, so it never shows up in `ps` or in output.
+# Exits non-zero on failure. Do not retry in a loop (a 429 means stop).
+set -u
+
+dry=0
+if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+
+if [ "$#" -ne 4 ]; then
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+fi
+agent="$1"; urg="$2"; reason="$3"; msg="$4"
+
+[ -n "${AGENT_PING_URL:-}" ]   || { echo "agent-ping: AGENT_PING_URL is not set" >&2; exit 2; }
+[ -n "${AGENT_PING_TOPIC:-}" ] || { echo "agent-ping: AGENT_PING_TOPIC is not set" >&2; exit 2; }
+
+case "$urg" in
+  urgent) prio=5; urg_tag=rotating_light ;;
+  high)   prio=4; urg_tag=warning ;;
+  normal) prio=3; urg_tag=bell ;;
+  low)    prio=2; urg_tag=information_source ;;
+  *) echo "agent-ping: urgency must be urgent|high|normal|low" >&2; exit 2 ;;
+esac
+case "$reason" in
+  approval) reason_tag=key ;;
+  question) reason_tag=question ;;
+  inbox)    reason_tag=incoming_envelope ;;
+  blocked)  reason_tag=no_entry ;;
+  done)     reason_tag=white_check_mark ;;
+  info)     reason_tag=speech_balloon ;;
+  *) echo "agent-ping: reason must be approval|question|inbox|blocked|done|info" >&2; exit 2 ;;
+esac
+
+body=$(python3 -c '
+import json, os, sys
+agent, urg, reason, prio, msg, t1, t2 = sys.argv[1:8]
+print(json.dumps({
+    "topic": os.environ["AGENT_PING_TOPIC"],
+    "title": f"{agent} - {reason}",
+    "message": f"{urg}: {msg}",
+    "priority": int(prio),
+    "tags": [t1, t2],
+}))' "$agent" "$urg" "$reason" "$prio" "$msg" "$urg_tag" "$reason_tag") || exit 2
+
+if [ "$dry" = 1 ]; then
+  echo "$body"
+  exit 0
+fi
+
+url="${AGENT_PING_URL%/}"
+if [ -n "${AGENT_PING_TOKEN:-}" ]; then
+  code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -K - \
+           -H "Content-Type: application/json" -d "$body" "$url" \
+           <<<"header = \"Authorization: Bearer $AGENT_PING_TOKEN\"")
+else
+  code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+           -H "Content-Type: application/json" -d "$body" "$url")
+fi
+echo "ntfy status: $code"
+[ "$code" = 200 ]
